@@ -117,14 +117,51 @@ const cases = {
     assert.equal((await sh('mount -o remount,rw / 2>&1; echo $?')).out.trim().split('\n').at(-1), '32');
     return (await sh('for p in /proc/[0-9]*; do cat $p/environ 2>/dev/null | tr "\\0" "\\n" | grep -c KEY; done | sort | uniq -c')).out;
   },
+  async 'what a sandbox keeps in'() {
+    // One /tmp and /dev/shm for each command, at the same time and one after the other.
+    const [a, b] = await Promise.all([0, 200].map(wait => sleep(wait).then(() => sh('ls /tmp /dev/shm; touch /tmp/seen /dev/shm/seen; sleep 1; ls /tmp'))));
+    assert.deepEqual([a.out, b.out], ['/dev/shm:\n\n/tmp:\nseen\n', '/dev/shm:\n\n/tmp:\nseen\n']);
+    // Its own processes only. The first is a copy of the service, which holds the launch key: closed to all others.
+    const outside = sh('sleep 3.21');
+    await sleep(300);
+    const alone = await sh('ps -eo pid=,comm= | head -2; pgrep -x sleep; for f in mem environ maps; do head -c 1 /proc/1/$f; done 2>&1 | grep -c denied; ls /proc/1/root/ /proc/1/cwd/ /proc/1/ns/mnt 2>&1 | grep -c denied; ls /proc/1/fd | wc -l; kill -9 1; kill -TERM 1; kill -SEGV 1; echo alive');
+    assert.match(alone.out, /^ +1 dsh-service\n +2 bash\n3\n3\n0\nalive\n$/);
+    await outside;
+    // The rights of root it is left with, and none of these gets it more.
+    const rights = await sh('grep -E "^(CapPrm|CapEff|NoNewPrivs)" /proc/self/status | cut -f2 | tr "\\n" " "; ls -l /proc/self/fd | grep -c " -> "');
+    assert.equal(rights.out, '00000000000404ff 00000000000404ff 1 4\n');
+    for (const attempt of ['mount -o remount,rw /', 'mount -o remount,bind,rw /', 'umount /tmp', 'mknod /tmp/disk b 254 0', 'unshare -Urm true',
+      'mount -t proc proc /tmp', 'echo 1 > /proc/sys/vm/drop_caches', 'echo "|/tmp/x" > /proc/sys/kernel/core_pattern', 'echo h > /proc/sysrq-trigger', 'echo 0 > /sys/kernel/mm/ksm/run',
+      'touch /run/x', 'touch /opt/dsh-tools/x', 'touch /private/x', 'ls /dev/vda', 'nsenter -t 1 -m true'])
+      assert.notEqual((await sh(attempt)).exitCode, 0, attempt);
+    assert.equal((await sh('ls /dev | xargs; echo x > /dev/null; head -c 3 /dev/zero | wc -c; head -c 9 /dev/urandom | wc -c; cat <(echo pipe); stat -c %a /tmp /dev/null | xargs; python3 -c "import pty,multiprocessing as m; pty.openpty(); m.Lock(); print(1)"')).out,
+      'core fd full null ptmx pts random shm stderr stdin stdout tty urandom zero\n3\n9\npipe\n755 666\n1\n');
+    return (await sh("sed -E 's/^[0-9]+ [0-9]+ [0-9]+:[0-9]+ //' /proc/self/mountinfo")).out;
+  },
+  async 'folders allowed besides the workspace'() {
+    await sh('mkdir -p /private/more/in /private/other; ln -s /private/more /private/link', { mode: 'danger-full-access' });
+    const allow = (folders, command) => sh(command, { sandboxPolicy: policy('workspace-write', { additionalWritableRoots: folders }) });
+    const tries = 'for f in /private/more /private/more/in /private/other . /root /root/workspace /etc; do touch $f/w 2>/dev/null && echo -n "yes " || echo -n "no "; done';
+    assert.equal((await allow(['/private/more'], tries)).out, 'yes yes no yes yes yes no ');
+    assert.equal((await allow(['/private/more/in', '/private/more/in'], tries)).out, 'no yes no yes yes yes no ');
+    assert.equal((await allow([], tries)).out, 'no no no yes yes yes no ');
+    assert.equal((await allow(['/private/link'], 'true')).error, 'guest_writable_folder');
+    assert.equal((await sh('ls /private/more/w /private/more/in/w | wc -l; rm -rf /private/more /private/other /private/link; rm -f /root/w', { mode: 'danger-full-access' })).out, '2\n');
+    rmSync(`${workspace}/w`);
+  },
+  async 'a folder the sandbox does not have'() {
+    await sh('mkdir -p /tmp/outside', { mode: 'danger-full-access' });
+    const r = await sh('pwd; echo $PWD; ls /tmp', { workdir: '/tmp/outside' });
+    assert.equal(r.out, '/root\n/root\n');
+    await sh('rmdir /tmp/outside', { mode: 'danger-full-access' });
+  },
   async 'a sandbox that cannot be had'() {
     const wrong = await sh('true', { sandboxPolicy: { mode: 'everything' } });
     assert.equal(wrong.status, 400);
     const folder = await sh('true', { sandboxPolicy: policy('workspace-write', { additionalWritableRoots: ['/no/such'] }) });
     const gone = await sh('true', { workdir: '/no/such' });
-    const failed = await sh('echo "bwrap: it broke" >&2; exit 1');
-    for (const r of [folder, gone, failed]) assert.ok(r.error, JSON.stringify(r));
-    return [folder, gone, failed, await sh('true', { workdir: '/no/such', mode: 'danger-full-access' })].map(({ error, message, subject }) => ({ error, message, subject }));
+    assert.deepEqual([folder.error, gone.error], ['guest_writable_folder', 'guest_no_folder']);
+    return [folder, gone, await sh('true', { workdir: '/no/such', mode: 'danger-full-access' })].map(({ error, message, subject }) => ({ error, message, subject }));
   },
   async 'long output keeps its end'() {
     const r = await sh('seq 1 60000', { stdoutMaxBytes: 1000 });
@@ -156,6 +193,12 @@ const cases = {
     r = await sh('trap "" TERM; echo begun; while :; do sleep 0.2; done', { timeoutMs: 700, mode: 'danger-full-access' });
     assert.deepEqual([r.timedOut, r.signal, r.exitCode], [true, 'SIGKILL', null]);
     assert.ok(Date.now() - began > 3000 && Date.now() - began < 6500, String(Date.now() - began));
+    // In a sandbox nothing is left to hold on.
+    began = Date.now();
+    r = await sh('trap "" TERM; (trap "" TERM; setsid sleep 71) & while :; do sleep 0.2; done', { timeoutMs: 700 });
+    assert.deepEqual([r.timedOut, r.signal, r.exitCode], [true, 'SIGTERM', null]);
+    assert.ok(Date.now() - began < 2500, String(Date.now() - began));
+    assert.equal((await sh('pgrep -xc sleep', { mode: 'danger-full-access' })).out.trim(), '0');
     r = await sh('sleep 1.5; echo done', { timeoutMs: 700, onExpiry: 'none' });
     assert.deepEqual([r.timedOut, r.out], [false, 'done\n']);
     assert.ok((await sh('true', { timeoutMs: -1 })).error);
@@ -264,6 +307,20 @@ const cases = {
     writeFileSync(`${workspace}/live.txt`, 'after!');
     assert.equal((await sh('cat live.txt; echo guest > guest.txt')).out, 'after!');
     assert.equal(readFileSync(`${workspace}/guest.txt`, 'utf8'), 'guest\n');
+    // While another command holds the workspace, and then without it: no mount of it is left anywhere.
+    const other = sh('sleep 1.5; cat live.txt');
+    await sleep(400);
+    writeFileSync(`${workspace}/live.txt`, 'third.');
+    assert.equal((await sh('cat live.txt')).out, 'third.');
+    await other;
+    const count = async () => JSON.parse((await sh('cat /run/dsh-renew', { mode: 'danger-full-access' })).out).ff.count;
+    const before = await count();
+    for (const text of ['4', '5', '6']) {
+      writeFileSync(`${workspace}/live.txt`, text);
+      assert.equal((await sh('cat live.txt')).out, text);
+      await sleep(400);
+    }
+    assert.ok(await count() >= before + 3, 'mounted anew after every command');
     assert.ok(JSON.parse((await sh('cat /run/dsh-renew', { mode: 'danger-full-access' })).out).ff.count > 0);
   },
   async 'a system disk made writable is said'() {

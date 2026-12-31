@@ -5,12 +5,13 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::sandbox::Sandbox;
 use crate::{lock, Failure};
 
 /// How long output is held back so that it goes out in fewer, larger rows.
@@ -36,6 +37,27 @@ pub fn reap_orphans() {
         }
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
     }
+}
+
+/// Starts a program and notes it as one of ours; `start` gives its number, or a negative one. Held while starting:
+/// one that does not start is waited for by who started it, and must not be taken for an orphan.
+pub fn own(start: impl FnOnce() -> i32) -> i32 {
+    let mut own = lock(&OWN);
+    let pid = start();
+    if pid > 0 {
+        own.get_or_insert_with(HashSet::new).insert(pid);
+    }
+    pid
+}
+
+/// Waits for a program of ours that has ended or is about to.
+pub fn disown(pid: i32) -> Option<ExitStatus> {
+    let mut status = 0;
+    // Taken off the list before another process can have its number.
+    let mut own = lock(&OWN);
+    let ended = unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
+    own.get_or_insert_with(HashSet::new).remove(&pid);
+    ended.then(|| ExitStatus::from_raw(status))
 }
 
 /// The last `max` bytes of a stream, and how long the stream was.
@@ -180,6 +202,7 @@ fn poll(wanted: &[(RawFd, i16)], until: Option<Instant>) -> Vec<bool> {
 
 pub struct Start<'a> {
     pub argv: Vec<String>,
+    pub sandbox: Option<Sandbox>,
     pub cwd: &'a str,
     pub env: Vec<(String, String)>,
     pub stdin: Option<Vec<u8>>,
@@ -195,9 +218,10 @@ pub struct Start<'a> {
 type HandOn = fn(&mut Client, &mut Vec<u8>, bool);
 
 pub struct Job {
-    child: Child,
+    pid: i32,
+    sandboxed: bool,
     ended: OwnedFd,
-    stdin: Option<(std::process::ChildStdin, Vec<u8>, usize)>,
+    stdin: Option<(std::fs::File, Vec<u8>, usize)>,
     pipes: [Option<std::fs::File>; 2],
     pub stdout: Tail,
     pub stderr: Tail,
@@ -214,7 +238,7 @@ pub struct Job {
     kill_at: Option<Instant>,
     asked: bool,
     drained_by: Option<Instant>,
-    exit: Option<std::process::ExitStatus>,
+    exit: Option<ExitStatus>,
     pub timed_out: bool,
     pub aborted: bool,
 }
@@ -223,49 +247,66 @@ fn nonblocking(fd: RawFd) {
     unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
 }
 
+/// Starts a program with every right. In a session of its own, so that everything it starts can be ended with it.
+fn start_plain(argv: &[String], cwd: &str, env: Vec<(String, String)>, stdio: [Stdio; 3]) -> Result<i32, Failure> {
+    let [stdin, stdout, stderr] = stdio;
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).current_dir(cwd).env_clear().envs(env).stdin(stdin).stdout(stdout).stderr(stderr);
+    unsafe { command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+    let mut failure = None;
+    let pid = own(|| command.spawn().map_or_else(|error| {
+        let missing = !std::path::Path::new(cwd).is_dir();
+        failure = Some(Failure::new(if missing { "guest_no_folder" } else { "guest_not_started" })
+            .with("subject", json!(if missing { cwd.to_string() } else { error.to_string() })));
+        -1
+    }, |child| child.id() as i32));
+    failure.map_or(Ok(pid), Err)
+}
+
 impl Job {
     pub fn start(what: Start) -> Result<Job, Failure> {
-        let mut command = Command::new(&what.argv[0]);
-        command.args(&what.argv[1..]).current_dir(what.cwd).env_clear().envs(what.env)
-            .stdin(if what.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        // A session of its own, so that everything it starts can be ended with it.
-        unsafe { command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
         reap_orphans();
-        // Held while starting: a program that does not start is waited for in there, and must not be taken for an orphan.
-        let mut own = lock(&OWN);
-        let mut child = command.spawn().map_err(|error| {
-            let missing = !std::path::Path::new(what.cwd).is_dir();
-            Failure::new(if missing { "guest_no_folder" } else { "guest_not_started" })
-                .with("subject", json!(if missing { what.cwd.to_string() } else { error.to_string() }))
-        })?;
-        let pid = child.id() as i32;
-        own.get_or_insert_with(HashSet::new).insert(pid);
-        drop(own);
+        let no_pipe = |error: std::io::Error| Failure::new("guest_not_started").with("subject", json!(error.to_string()));
+        let file = |end: OwnedFd| std::fs::File::from(end);
+        let (stdout, stdout_end) = std::io::pipe().map_err(no_pipe)?;
+        let (stderr, stderr_end) = std::io::pipe().map_err(no_pipe)?;
+        let (stdin_end, stdin) = match what.stdin {
+            Some(data) => {
+                let (end, pipe) = std::io::pipe().map_err(no_pipe)?;
+                (file(end.into()), Some((file(pipe.into()), data, 0)))
+            }
+            None => (std::fs::File::open("/dev/null").map_err(no_pipe)?, None),
+        };
+        let sandboxed = what.sandbox.is_some();
+        let pid = match what.sandbox {
+            Some(sandbox) => sandbox.start(&what.argv, what.cwd, what.env, [stdin_end.as_raw_fd(), stdout_end.as_raw_fd(), stderr_end.as_raw_fd()])?,
+            None => start_plain(&what.argv, what.cwd, what.env, [stdin_end.into(), stdout_end.into(), stderr_end.into()])?,
+        };
         let ended = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
         assert!(ended >= 0, "pidfd: {}", std::io::Error::last_os_error());
         let ended = unsafe { OwnedFd::from_raw_fd(ended) };
-        let pipes = [child.stdout.take().map(|pipe| std::fs::File::from(OwnedFd::from(pipe))), child.stderr.take().map(|pipe| std::fs::File::from(OwnedFd::from(pipe)))];
-        for pipe in pipes.iter().flatten() {
+        let pipes = [Some(file(stdout.into())), Some(file(stderr.into()))];
+        for pipe in pipes.iter().flatten().chain(stdin.iter().map(|(pipe, ..)| pipe)) {
             nonblocking(pipe.as_raw_fd());
         }
-        let stdin = child.stdin.take().zip(what.stdin).map(|(pipe, data)| {
-            nonblocking(pipe.as_raw_fd());
-            (pipe, data, 0)
-        });
         let now = Instant::now();
-        Ok(Job { child, ended, stdin, pipes, stdout: Tail::new(what.stdout), stderr: Tail::new(what.stderr), live: false, shown: [0; 2], hand_on: None, held: Vec::new(),
+        Ok(Job { pid, sandboxed, ended, stdin, pipes, stdout: Tail::new(what.stdout), stderr: Tail::new(what.stderr), live: false, shown: [0; 2], hand_on: None, held: Vec::new(),
             flushed: now, grace: what.grace, limit: what.limit.map(|limit| now + limit), kill_at: None, asked: false, drained_by: None,
             exit: None, timed_out: false, aborted: false })
     }
 
     fn signal(&self, signal: i32) -> bool {
-        unsafe { libc::kill(-(self.child.id() as i32), signal) == 0 }
+        unsafe { libc::kill(-self.pid, signal) == 0 }
     }
 
     /// Asks the program and all it started to end; what is still there after the grace period is ended.
     fn end(&mut self) {
         if !std::mem::replace(&mut self.asked, true) {
             self.signal(libc::SIGTERM);
+            // The sandbox's first process passes over a request. Everything in the sandbox ends with it.
+            if self.sandboxed {
+                unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            }
             self.kill_at = Some(Instant::now() + self.grace);
         }
     }
@@ -341,12 +382,8 @@ impl Job {
                 take(&mut self.pipes[1], |bytes| self.stderr.push(bytes));
             }
             if ready[1] {
-                let mut own = lock(&OWN);
-                self.exit = self.child.try_wait().ok().flatten();
-                if self.exit.is_some() {
-                    own.get_or_insert_with(HashSet::new).remove(&(self.child.id() as i32));
-                    self.drained_by = Some(Instant::now() + self.grace);
-                }
+                self.exit = disown(self.pid);
+                self.drained_by = Some(Instant::now() + self.grace);
             }
         }
     }
@@ -356,7 +393,7 @@ impl Job {
         self.pipes = [None, None];
         self.stdin = None;
         if let Some(at) = self.kill_at.take().filter(|_| self.signal(0)) {
-            let group = self.child.id() as i32;
+            let group = self.pid;
             let _ = std::thread::Builder::new().stack_size(crate::STACK).spawn(move || {
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -432,7 +469,10 @@ impl Job {
         const NAMES: [&str; 31] = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1",
             "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN",
             "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"];
-        self.exit.and_then(|exit| exit.signal()).and_then(|signal| NAMES.get(signal as usize - 1).copied())
+        let signal = self.exit.and_then(|exit| exit.signal());
+        // What ends a sandbox that was asked to end is not what the program was sent.
+        let asked = self.sandboxed && self.asked && signal == Some(libc::SIGKILL);
+        signal.map(|signal| if asked { libc::SIGTERM } else { signal }).and_then(|signal| NAMES.get(signal as usize - 1).copied())
     }
 }
 
