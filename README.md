@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="assets/demo.gif" width="800" alt="Recorded on an iPhone 15 in real time: a chat message asks for a command, Linux wakes up inside the app in 0.85 s, and uname, Ubuntu, Python and git answer 1.30 s later">
+</p>
+
+<p align="center">
   <img src="assets/logo.png" width="160" alt="Pallas VM">
 </p>
 

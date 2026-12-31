@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="assets/demo.zh-CN.gif" width="800" alt="iPhone 15 真机实录，没有加速：在对话里发一句话，App 里的 Linux 0.91 秒醒来，再过 1.34 秒 uname、Ubuntu、Python 和 git 的结果就出来了">
+</p>
+
+<p align="center">
   <img src="assets/logo.png" width="160" alt="Pallas VM">
 </p>
 
