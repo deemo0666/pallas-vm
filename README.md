@@ -19,9 +19,25 @@
   <img alt="Resume" src="https://img.shields.io/badge/resume-~1%20s-green">
 </p>
 
-Pallas VM is the execution layer of [Pallas Agent](https://github.com/deemo0666/pallas-agent). The shell, Python, npm and git that the agent runs on an iPhone all run in this virtual machine, inside the app's own process. No jailbreak, no remote server, no JIT entitlement.
+Pallas VM is built to be the execution layer of a local agent harness, and does that job in [Pallas Agent](https://github.com/deemo0666/pallas-agent): the shell, Python, npm and git that the agent runs on an iPhone all run in this virtual machine, inside the app's own process. That shaped the design. An agent searches files all the time, its commands belong in a sandbox, and nobody wants to wait half a minute for a boot. No jailbreak, no remote server, no JIT entitlement.
 
 iOS forbids ordinary apps from generating executable code (W^X, no `MAP_JIT`). Pallas VM puts QEMU's TCG front end in front of the **iOS-TCI threaded-code back end**: guest instructions become TCG IR, then chains of addresses of precompiled gadgets that an indirect-branch loop executes. Only data is ever written.
+
+## Quick start
+
+**Try it on an iPhone.** Install Pallas Agent from [TestFlight](https://testflight.apple.com/join/73Pbt1su), sign in to a model, and send "Run `uname -a` in Linux". The first start takes about ten seconds, later ones about one.
+
+**Build and test it on a Mac with Apple silicon.** You need Xcode's command line tools and Homebrew.
+
+```sh
+brew install qemu zstd e2fsprogs node python rustup
+export PATH="$(brew --prefix rustup)/bin:$PATH"
+rustup default stable && rustup target add aarch64-unknown-linux-musl
+
+git clone https://github.com/deemo0666/pallas-vm && cd pallas-vm
+python3 runtime/build.py                                                   # kernel, initramfs and disks
+node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools      # boots the machine and runs commands in it
+```
 
 ## Performance
 

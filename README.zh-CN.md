@@ -19,9 +19,25 @@
   <img alt="Resume" src="https://img.shields.io/badge/resume-~1%20s-green">
 </p>
 
-Pallas VM 是 [Pallas Agent](https://github.com/deemo0666/pallas-agent) 的执行层：智能体在 iPhone 上跑的 shell、Python、npm、git，都在这台 App 进程内的虚拟机里完成。不越狱、不借助外部服务器，也不需要 JIT 授权。
+Pallas VM 是给本地 Agent Harness 用的执行层，现在用在 [Pallas Agent](https://github.com/deemo0666/pallas-agent) 里：智能体在 iPhone 上跑的 shell、Python、npm、git，都在这台 App 进程内的虚拟机里完成。设计也是围着这件事来的：智能体频繁搜文件，它的命令要放进沙箱，人也等不了半分钟开机。不越狱、不借助外部服务器，也不需要 JIT 授权。
 
 iOS 禁止普通 App 生成可执行代码（W^X、没有 `MAP_JIT`）。Pallas VM 在 QEMU 的 TCG 前端之后接 **iOS-TCI 线程代码后端**：客机指令先翻成 TCG IR，再编排成预编译 gadget 的地址链，由间接跳转循环执行，全程只写数据。
+
+## 快速开始
+
+**在 iPhone 上试。** 从 [TestFlight](https://testflight.apple.com/join/73Pbt1su) 安装 Pallas Agent，登录一个模型，然后发一句「在 Linux 里跑 `uname -a`」。第一次启动约十秒，以后约一秒。
+
+**在 Apple 芯片的 Mac 上构建和测试。** 需要 Xcode 命令行工具和 Homebrew。
+
+```sh
+brew install qemu zstd e2fsprogs node python rustup
+export PATH="$(brew --prefix rustup)/bin:$PATH"
+rustup default stable && rustup target add aarch64-unknown-linux-musl
+
+git clone https://github.com/deemo0666/pallas-vm && cd pallas-vm
+python3 runtime/build.py                                                   # 制作内核、initramfs 和磁盘
+node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools      # 启动虚拟机，在里面跑命令
+```
 
 ## 性能
 
