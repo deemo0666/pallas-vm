@@ -12,7 +12,7 @@
   <img alt="QEMU" src="https://img.shields.io/badge/QEMU-10.0.12-orange">
   <img alt="TCG" src="https://img.shields.io/badge/TCG-iOS--TCI-blue">
   <img alt="Guest" src="https://img.shields.io/badge/guest-Linux%206.12%20aarch64-black">
-  <img alt="Resume" src="https://img.shields.io/badge/resume-~1.6%20s-green">
+  <img alt="Resume" src="https://img.shields.io/badge/resume-~1%20s-green">
 </p>
 
 Pallas VM is the execution layer of [Pallas Agent](https://github.com/deemo0666/pallas-agent). The shell, Python, npm and git that the agent runs on an iPhone all run in this virtual machine, inside the app's own process. No jailbreak, no remote server, no JIT entitlement.
@@ -21,16 +21,16 @@ iOS forbids ordinary apps from generating executable code (W^X, no `MAP_JIT`). P
 
 ## Performance
 
-Measured on iPhone, interpreter only, no JIT.
+Interpreter only, no JIT; the times are from an iPhone 15.
 
 | | Stock setup | Pallas VM |
 |---|---|---|
-| Cold boot to first command | 28 s | **11 s** |
-| Launch from saved machine | — | **~1.6 s** |
+| Cold boot to first command | 28 s | **9.5 s** |
+| First command from a saved machine | — | **~1 s** |
 | `rg` / `grep` / `find` over the workspace | in guest, over 9p | **native in host, identical output** |
 | Rust programs using SIMD hash tables | crash at random | **correct** (TCTI fix) |
 
-Profiling showed instruction translation is under 5% of the cost; 9p round trips and boot work dominate. Every change below attacks one of those.
+Translating instructions is under 5% of the cost. Nearly all of the rest is interpretation, so most changes below give the guest less to do: fewer programs to start, fewer 9p round trips, less work at boot. A program that computes for long is still many times slower than on the phone itself.
 
 ## Compared with iSH
 
@@ -44,7 +44,7 @@ Profiling showed instruction translation is under 5% of the cost; 9p round trips
 | Userland | Alpine i386 (musl) | **Ubuntu 24.04 arm64 (glibc)**: official arm64 builds of Node.js, Python, Rust tools run as is |
 | 64-bit programs | Not supported | Supported |
 | Kernel features (namespaces, cgroups, ext4, 9p, bubblewrap sandboxing) | Only what the syscall layer reimplements | Whatever Linux has |
-| Start-up | No kernel to boot | Whole-machine snapshot, ~1.6 s |
+| Start-up | No kernel to boot | Whole-machine snapshot, ~1 s |
 | Integration | Standalone terminal app | Embedded runtime driven by an agent over QMP and loopback services |
 
 User-mode emulation is lighter and has no boot at all; full-system emulation buys compatibility: a real kernel means real semantics, and an arm64 guest means the modern toolchain ecosystem works without 32-bit x86 ports.
@@ -60,6 +60,7 @@ User-mode emulation is lighter and has no boot at all; full-system emulation buy
 - **Whole-machine snapshot.** The host saves the machine over QMP (~115 MB) at the point "guest service listening, workspace not mounted" and resumes it with `loadvm` on every launch.
 - **Snapshot validity graph.** A snapshot is used only if kernel, initramfs and tools disk (by content hash), QEMU and the host framework (by linker identity), system disk (size and time) and the state file (checksum) all match. Otherwise: cold boot and re-save; a failed load resets in place.
 - **Read-only root at every permission level**, `/tmp` and `/run` in RAM, so a snapshot can never disagree with its disk.
+- **Memory only as it is used.** Guest RAM costs the app what the guest has written, and freed pages go back to iOS. With Linux running, the whole app went from 646 to 277 MiB on an iPhone 15.
 - **Self-healing port forwarding.** iOS reclaims slirp's hostfwd sockets in the background; the host rebuilds them over QMP (`hostfwd_remove/add`) without restarting the guest.
 
 ### Kernel and initramfs
@@ -68,8 +69,9 @@ User-mode emulation is lighter and has no boot at all; full-system emulation buy
 - **RNG reseed on resume**, so repeated restores never share entropy state.
 
 ### Userland
-- **Precompiled caches on a read-only tools disk**: V8 code cache for the guest service and npm, `.pyc` for Python's standard library, CA bundle and ripgrep, all built at image time by booting the same kernel.
-- **npm and the guest service bundled with esbuild** into single files, with lazy loading for rarely used modules.
+- **Command service in Rust** ([`runtime/guest/service`](runtime/guest/service)): the first process of the machine and its only long-running one. It takes commands, file reads and searches from the app, runs each in its sandbox and streams the output back. It replaced a Node.js service, which alone cost some 120 MB and most of a cold start.
+- **Precompiled caches on a read-only tools disk**: V8 code cache for npm, `.pyc` for Python's standard library, CA bundle and ripgrep, all built at image time by booting the same kernel.
+- **npm bundled with esbuild** into one file, with lazy loading for rarely used modules.
 - **Sparse home disk** with uninitialised inode tables (`noinit_itable`), so it grows only with what is written.
 - **bubblewrap sandbox with every capability dropped**: commands cannot remount root, load modules or read other processes.
 
@@ -103,18 +105,41 @@ User-mode emulation is lighter and has no boot at all; full-system emulation buy
 - The two communicate only through a QMP pipe and network port forwarding. The host calls no QEMU internals, and none of its code is compiled into QEMU.
 - Programs in the guest reach the host only over the network and 9p.
 
-Pallas Agent's application code is not in this repository and is not covered by the licenses below.
+The rest of Pallas Agent is not in this repository and is not covered by the licenses below. Its open part is [pallas-agent](https://github.com/deemo0666/pallas-agent).
 
 ## Repository contents
 
 | Where | What |
 |---|---|
+| [`runtime/`](runtime) | Our part of the machine: host code, guest programs, image builder and tests (below) |
 | [Releases](../../releases) | Unmodified mirrors of each component's upstream source archive, with `SHA256SUMS` |
 | [`qemu/`](qemu) | Source patch and binary patcher for the TCTI fix; the license notice shipped in the app, `UTM-Licenses.plist` |
 | [`qemu/utm-patches/`](qemu/utm-patches) | UTM 5.0.8's build script, dependency list and patches ([v5.0.8 tag](https://github.com/utmapp/UTM/tree/v5.0.8)) |
 | [`guest/`](guest) | Names and exact versions of the Ubuntu source packages in the guest |
 | [`scripts/`](scripts) | A script that re-downloads every Ubuntu source package from Launchpad |
 | [`licenses/`](licenses) | GPL-2.0 and LGPL-2.1 texts and QEMU's license notes |
+
+## Runtime source
+
+| Under `runtime/` | What |
+|---|---|
+| `native/guest.m` | Host side: configures and starts QEMU, saves and loads the machine, memory, port forwards |
+| `native/offload.c`, `native/search/` | `rg`, `grep`, `find` and `sha*sum` run natively in the app, on ripgrep's libraries |
+| `engine/` | The app engine's client: starts the machine when needed, sends commands, reads results |
+| `guest/service/` | The command service (Rust): sandbox, processes, output, workspace renewal |
+| `guest/offload/` | The guest's stand-in for the search programs (Rust); declines whatever it cannot answer identically |
+| `guest/guest-init`, `guest/guest-shell-start`, `guest/initrd.py` | Initramfs and boot |
+| `linux_tools.py`, `tool_image.py`, `guest_vm.py` | Builds the kernel, initramfs and disks from pinned downloads |
+| `tests/` | Service, search parity, speed and TCTI checks that run on a Mac |
+
+Build the machine's images and test the service on a Mac (requirements are at the top of `runtime/build.py`):
+
+```sh
+python3 runtime/build.py
+node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools
+```
+
+`native/` and `engine/` are the code the app uses, not a finished library: they expect Pallas Agent's engine module around them. Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## 1. QEMU and the libraries it links
 
@@ -173,7 +198,7 @@ The guest also carries Node.js, Python, ripgrep and similar components under per
 
 Pallas VM is designed and built by [deemo0666](https://github.com/deemo0666) for [Pallas Agent](https://github.com/deemo0666/pallas-agent): the TCTI fix, the snapshot-resume path, the native offload and the guest pipeline described above.
 
-If you use any of it, keep the copyright notices and credit **"Pallas VM by deemo0666 (Pallas Agent)"** with a link to this repository. Our QEMU patch is GPL-2.0, our scripts are MIT, and this documentation is CC BY 4.0; see [LICENSE](LICENSE). The Pallas name and logo are not licensed.
+If you use any of it, keep the copyright notices and credit **"Pallas VM by deemo0666 (Pallas Agent)"** with a link to this repository. Our QEMU patch is GPL-2.0, `runtime/` is GPL-2.0-or-later, our scripts are MIT, and this documentation is CC BY 4.0; see [LICENSE](LICENSE). The Pallas name and logo are not licensed.
 
 ## Requesting source
 

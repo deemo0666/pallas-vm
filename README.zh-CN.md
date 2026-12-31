@@ -12,7 +12,7 @@
   <img alt="QEMU" src="https://img.shields.io/badge/QEMU-10.0.12-orange">
   <img alt="TCG" src="https://img.shields.io/badge/TCG-iOS--TCI-blue">
   <img alt="Guest" src="https://img.shields.io/badge/guest-Linux%206.12%20aarch64-black">
-  <img alt="Resume" src="https://img.shields.io/badge/resume-~1.6%20s-green">
+  <img alt="Resume" src="https://img.shields.io/badge/resume-~1%20s-green">
 </p>
 
 Pallas VM 是 [Pallas Agent](https://github.com/deemo0666/pallas-agent) 的执行层：智能体在 iPhone 上跑的 shell、Python、npm、git，都在这台 App 进程内的虚拟机里完成。不越狱、不借助外部服务器，也不需要 JIT 授权。
@@ -21,16 +21,16 @@ iOS 禁止普通 App 生成可执行代码（W^X、没有 `MAP_JIT`）。Pallas 
 
 ## 性能
 
-均在 iPhone 实测，纯解释执行，无 JIT。
+纯解释执行，无 JIT；时间在 iPhone 15 上测得。
 
 | | 原始配置 | Pallas VM |
 |---|---|---|
-| 冷启动到能执行命令 | 28 s | **11 s** |
-| 从保存的整机状态启动 | — | **约 1.6 s** |
+| 冷启动到第一条命令跑完 | 28 s | **9.5 s** |
+| 从保存的整机状态恢复，到第一条命令跑完 | — | **约 1 s** |
 | 在工作区里跑 `rg` / `grep` / `find` | 客机内，经 9p | **宿主原生执行，输出一致** |
 | 用 SIMD 哈希表的 Rust 程序 | 随机崩溃 | **正确**（TCTI 修复） |
 
-性能剖析显示指令翻译只占不到 5%，大头是 9p 往返和启动开销。下面每一项改动都针对其中之一。
+指令翻译只占不到 5%，其余几乎都是解释执行本身，所以下面大多数改动是让客机少干活：少起程序、少走 9p 往返、启动时少做事。长时间计算的程序仍然比直接在手机上跑慢很多倍。
 
 ## 与 iSH 的对比
 
@@ -44,7 +44,7 @@ iOS 禁止普通 App 生成可执行代码（W^X、没有 `MAP_JIT`）。Pallas 
 | 用户态 | Alpine i386（musl） | **Ubuntu 24.04 arm64（glibc）**：Node.js、Python、Rust 工具的官方 arm64 构建直接可用 |
 | 64 位程序 | 不支持 | 支持 |
 | 内核特性（namespace、cgroup、ext4、9p、bubblewrap 沙箱） | 只有系统调用层重新实现的部分 | Linux 有的都有 |
-| 启动 | 没有内核要启动 | 整机快照，约 1.6 s |
+| 启动 | 没有内核要启动 | 整机快照，约 1 s |
 | 集成方式 | 独立的终端 App | 嵌入式运行时，由智能体经 QMP 和回环服务驱动 |
 
 用户态模拟更轻，没有启动过程；整机模拟换来的是兼容性：真内核就有真语义，arm64 客机让现代工具链生态不用依赖 32 位 x86 移植就能直接用。
@@ -60,6 +60,7 @@ iOS 禁止普通 App 生成可执行代码（W^X、没有 `MAP_JIT`）。Pallas 
 - **整机快照。** 在「guest 服务已监听、工作区未挂载」这一刻经 QMP 保存整机（约 115 MB），之后每次启动用 `loadvm` 恢复。
 - **快照有效性校验。** 内核、initramfs、工具盘按内容哈希，QEMU 和宿主框架按链接标识，系统盘按尺寸和时间，状态文件按校验和，全部一致才用快照；否则冷启动并重存，载入失败当场复位。
 - **所有权限档下根文件系统都只读**，`/tmp`、`/run` 在内存里，快照和磁盘永远一致。
+- **内存用多少占多少。** 客机内存只按写过的部分计入 App，释放的页还给 iOS。开着 Linux 时，整个 App 在 iPhone 15 上从 646 MiB 降到 277 MiB。
 - **端口转发自愈。** iOS 在后台回收 slirp 的 hostfwd 套接字后，宿主经 QMP（`hostfwd_remove/add`）原地重建，客机不重启。
 
 ### 内核与 initramfs
@@ -68,8 +69,9 @@ iOS 禁止普通 App 生成可执行代码（W^X、没有 `MAP_JIT`）。Pallas 
 - **恢复时重置内核随机数**，多次恢复不会共享熵状态。
 
 ### 用户态
-- **只读工具盘上的预编译缓存**：guest 服务和 npm 的 V8 代码缓存、Python 标准库的 `.pyc`、CA 证书、ripgrep，都在制作镜像时用同一个内核启动生成。
-- **npm 和 guest 服务用 esbuild 打成单文件**，少用的模块延迟加载。
+- **Rust 写的命令服务**（[`runtime/guest/service`](runtime/guest/service)）：客机的第一个进程，也是唯一常驻的进程。它接收 App 发来的命令、读文件和搜索请求，每条命令放进沙箱执行，边跑边传回输出。它取代了原来的 Node.js 服务，那个服务自己就占约 120 MB 内存和大半的冷启动时间。
+- **只读工具盘上的预编译缓存**：npm 的 V8 代码缓存、Python 标准库的 `.pyc`、CA 证书、ripgrep，都在制作镜像时用同一个内核启动生成。
+- **npm 用 esbuild 打成单文件**，少用的模块延迟加载。
 - **稀疏 home 盘**，inode 表不预先初始化（`noinit_itable`），写多少长多少。
 - **bubblewrap 沙箱丢弃全部 capability**：命令不能重挂根、加载模块或读其他进程。
 
@@ -103,18 +105,41 @@ iOS 禁止普通 App 生成可执行代码（W^X、没有 `MAP_JIT`）。Pallas 
 - 两者之间只通过 QMP 管道和网络端口转发通信。宿主不调用 QEMU 的内部函数，也不把自己的代码编进 QEMU。
 - 客机里的程序只经网络和 9p 与宿主交互。
 
-Pallas Agent 的应用代码不在本仓库，也不受下列许可证约束。
+Pallas Agent 的其余代码不在本仓库，也不受下列许可证约束。其中开源的部分在 [pallas-agent](https://github.com/deemo0666/pallas-agent)。
 
 ## 仓库内容
 
 | 位置 | 内容 |
 |---|---|
+| [`runtime/`](runtime) | 我们自己写的部分：宿主代码、客机程序、镜像制作脚本和测试（见下） |
 | [Releases](../../releases) | 每个组件的上游源码包原样镜像，`SHA256SUMS` 可用来核对 |
 | [`qemu/`](qemu) | TCTI 修复的源码补丁与二进制修补脚本；随 App 分发的许可清单 `UTM-Licenses.plist` |
 | [`qemu/utm-patches/`](qemu/utm-patches) | UTM 5.0.8 的构建脚本、依赖清单和补丁（[v5.0.8 标签](https://github.com/utmapp/UTM/tree/v5.0.8)） |
 | [`guest/`](guest) | 客机所用 Ubuntu 源码包的名称与确切版本 |
 | [`scripts/`](scripts) | 从 Launchpad 重新下载全部 Ubuntu 源码包的脚本 |
 | [`licenses/`](licenses) | GPL-2.0、LGPL-2.1 原文和 QEMU 的许可说明 |
+
+## 运行时源码
+
+| `runtime/` 下 | 内容 |
+|---|---|
+| `native/guest.m` | 宿主一侧：配置并启动 QEMU、保存和恢复整机、内存、端口转发 |
+| `native/offload.c`、`native/search/` | `rg`、`grep`、`find`、`sha*sum` 在 App 里原生执行，用 ripgrep 的库 |
+| `engine/` | App 引擎里的客户端：需要时启动虚拟机、发命令、读结果 |
+| `guest/service/` | 命令服务（Rust）：沙箱、进程、输出、工作区刷新 |
+| `guest/offload/` | 客机里搜索程序的替身（Rust），答不出完全相同结果的一律交还给真程序 |
+| `guest/guest-init`、`guest/guest-shell-start`、`guest/initrd.py` | initramfs 和启动过程 |
+| `linux_tools.py`、`tool_image.py`、`guest_vm.py` | 用固定版本的下载制作内核、initramfs 和磁盘 |
+| `tests/` | 在 Mac 上跑的测试：命令服务、搜索结果一致性、速度、TCTI |
+
+在 Mac 上制作镜像并测试命令服务（所需工具写在 `runtime/build.py` 开头）：
+
+```sh
+python3 runtime/build.py
+node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools
+```
+
+`native/` 和 `engine/` 是 App 实际使用的代码，不是可以直接调用的成品库，运行时需要 Pallas Agent 的引擎模块。欢迎提 issue 和 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 一、QEMU 和它链接的库
 
@@ -173,7 +198,7 @@ Linux 客户机里另有 Node.js、Python、ripgrep 等组件，许可证都是 
 
 Pallas VM 由 [deemo0666](https://github.com/deemo0666) 为 [Pallas Agent](https://github.com/deemo0666/pallas-agent) 设计和实现，包括上文的 TCTI 修复、快照恢复、原生分流和客户机构建流程。
 
-使用其中任何部分，请保留版权声明，并注明 **「Pallas VM by deemo0666 (Pallas Agent)」** 和本仓库链接。我们的 QEMU 补丁是 GPL-2.0，脚本是 MIT，文档是 CC BY 4.0，详见 [LICENSE](LICENSE)。Pallas 名称和 logo 不在授权范围内。
+使用其中任何部分，请保留版权声明，并注明 **「Pallas VM by deemo0666 (Pallas Agent)」** 和本仓库链接。我们的 QEMU 补丁是 GPL-2.0，`runtime/` 是 GPL-2.0-or-later，脚本是 MIT，文档是 CC BY 4.0，详见 [LICENSE](LICENSE)。Pallas 名称和 logo 不在授权范围内。
 
 ## 索取源码
 

@@ -1,0 +1,17 @@
+[package]
+name = "dsh-service"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+
+# Not panic = "abort": this is the machine's first process, and one bad request must not end it.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

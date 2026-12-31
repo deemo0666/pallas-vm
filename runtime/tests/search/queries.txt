@@ -1,0 +1,38 @@
+--no-config	--files	--glob=**/*.txt	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**	--glob=!**/.svn	--glob=!**/.svn/**
+--no-config	--files	--glob=*	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**
+--no-config	--files	--glob=!**	--glob={src,deep}/	--glob=src/deep/*.rs	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**
+--no-config	--files	--glob=!**	--glob={src}/	--glob=src/**/*.{py,rs}	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**
+--no-config	--files	--glob=*.md	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**	--	docs
+--no-config	--files	--glob=*.js	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**	--	./src
+--no-config	--files	--glob=*.nothing	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**
+--no-config	--files	--glob=*.txt	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**	--	ABS/sp ace
+--no-config	--files	--glob=**/文件*	--sort=modified	--no-ignore	--hidden	--glob=!**/.git	--glob=!**/.git/**
+--no-config	--files	--glob=[	--sort=modified	--no-ignore	--hidden
+--no-config	--files	--glob=*	--sort=modified	--no-ignore	--hidden	--	.git
+--no-config	--files	--glob=*	--sort=modified	--no-ignore	--hidden	--	missing-dir
+--no-config	--files	--glob=*	--sort=modified	--no-ignore	--hidden	--	src/a.txt
+--no-config	--files	--glob=*	--sort=modified	--no-ignore	--hidden	--	linkdir
+--no-config	--json	--regexp=foo
+--no-config	--json	--regexp=\w+测试
+--no-config	--json	--regexp=\d+
+--no-config	--json	--regexp=\p{Han}+
+--no-config	--json	--regexp=\bfoo\b
+--no-config	--json	--regexp=(?i)école|ÜNÏ
+--no-config	--json	--regexp=\s+indented
+--no-config	--json	--regexp=foo	--glob=*.{rs,py}
+--no-config	--json	--regexp=foo	--glob=!src/**
+--no-config	--json	--regexp=foo	--	docs
+--no-config	--json	--regexp=foo	--	docs/secret.md
+--no-config	--json	--regexp=foo	--	bin.dat
+--no-config	--json	--regexp=foo	--	.hidden
+--no-config	--json	--regexp=foo	--	ABS/src/deep
+--no-config	--json	--regexp=foo	--	linkdir
+--no-config	--json	--regexp=utf16
+--no-config	--json	--regexp=second
+--no-config	--json	--regexp=nomatchatall
+--no-config	--json	--regexp=(unclosed
+--no-config	--json	--regexp=foo\nbar
+--no-config	--json	--regexp=foo	--glob=[
+--no-config	--json	--regexp=foo	--	missing-file.txt
+--no-config	--json	--regexp=^$	--	empty.txt
+--no-config	--json	--regexp=-foo

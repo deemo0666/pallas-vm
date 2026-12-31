@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+# Out of the environment before anything is started: the service gets it on a descriptor.
+key=${DSH_KEY-}
+stages=${DSH_STAGES-}
+unset DSH_KEY DSH_STAGES
+read -r switched _ < /proc/uptime
+# ~/.local/bin last: what npm -g, pip --user and installers put there is found, and cannot shadow a system command.
+# /opt/dsh-tools/offload first: stand-ins that have the app run rg, grep, find and the checksum
+# programs natively when all they touch is in the workspace (guest/offload).
+export HOME=/root USER=root LOGNAME=root PATH=/opt/dsh-tools/offload:/opt/dsh-tools/bin:/opt/node/bin:/opt/dsh-tools/python/bin:/usr/local/bin:/usr/bin:/bin:/root/.local/bin
+read -r cmdline < /proc/cmdline
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+# The system disk is mounted read-only; the service keeps its scratch files in memory.
+mount -t tmpfs -o mode=1777,size=128m tmpfs /tmp
+# The phone's own path of the workspace is made a link to it here (guest/service). The path changes
+# with the app's container, so it lives in memory, where the phone keeps such folders.
+mount -t tmpfs -o mode=755 tmpfs /private
+mount -t tmpfs -o mode=755 tmpfs /var/mobile
+[ -d /Users ] && mount -t tmpfs -o mode=755 tmpfs /Users || true
+case " $cmdline " in
+    *' dsh_prime=1 '*)
+        # Image build. The tool volume is read-only on the phone, so whatever is not compiled
+        # here is compiled again by every command that loads it.
+        mkdir -p /opt/dsh-tools/bytecode /tmp/home
+        # The system disk is read-only here too; npm keeps its cache and logs under the home folder.
+        export HOME=/tmp/home
+        export NODE_COMPILE_CACHE=/opt/dsh-tools/bytecode
+        # npm is one file, and Node keeps for it what the first command to load it compiled: an
+        # install that unpacks an archive goes through more of npm than anything else here.
+        mkdir -p /tmp/prime/primed/package /tmp/prime/app && cd /tmp/prime
+        echo '{"name":"primed","version":"1.0.0"}' > primed/package/package.json
+        tar -czf primed.tgz -C primed package
+        cd app
+        echo '{"name":"prime","version":"1.0.0"}' > package.json
+        npm install ../primed.tgz --offline --no-audit --no-fund >/dev/null
+        test -f node_modules/primed/package.json
+        npm ci --offline --no-audit --no-fund >/dev/null
+        npm ls >/dev/null
+        cd /
+        test -n "$(find /opt/dsh-tools/bytecode -type f -print -quit)"
+        # Hash-based and unchecked: the sources never change under a read-only mount.
+        python3 -m compileall -q --invalidation-mode unchecked-hash /opt/dsh-tools/python/lib/python3.12 >/dev/null || true
+        for compiled in __pycache__/os json/__pycache__/decoder site-packages/openpyxl/__pycache__/__init__ \
+                site-packages/certifi/__pycache__/core; do
+            test -f "/opt/dsh-tools/python/lib/python3.12/$compiled.cpython-312.pyc"
+        done
+        umount /opt/dsh-tools
+        echo DSH_CACHE_READY
+        exec sleep infinity
+        ;;
+esac
+# What an older system disk lacks is added once, in a short writable spell:
+# certificate authorities at OpenSSL's default paths (the tool volume carries them), npm's normal
+# global prefix, the shared project reserved for npm's cache, and the system programs the tool
+# volume carries under sysroot/ (curl, git and their libraries; tool_image.add_debs lists them).
+npmrc=/opt/node/etc/npmrc
+sysroot_missing() {
+    [ -f /opt/dsh-tools/sysroot.list ] || return 1
+    while read -r path; do
+        [ -e "/$path" ] || return 0
+    done < /opt/dsh-tools/sysroot.list
+    return 1
+}
+if sysroot_missing || [ ! -e /etc/ssl/cert.pem ] || [ ! -e /etc/ssl/certs/ca-certificates.crt ] || [ ! -e /opt/node/lib/node_modules/npm ] ||
+        [ ! -e /opt/node/bin/npm ] || [ ! -e /opt/node/bin/npx ] || ! grep -Eq '^[[:space:]]*cache[[:space:]]*=' "$npmrc" 2>/dev/null; then
+    mount -o remount,rw /
+    mkdir -p /etc/ssl/certs /opt/node/etc /opt/node/lib/node_modules
+    if [ -f /opt/dsh-tools/sysroot.list ]; then
+        while read -r path; do
+            [ -e "/$path" ] || ln -sfn "/opt/dsh-tools/sysroot/$path" "/$path"
+        done < /opt/dsh-tools/sysroot.list
+    fi
+    for link in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do
+        [ -e "$link" ] || ln -s /opt/dsh-tools/etc/ssl/cert.pem "$link"
+    done
+    if [ ! -e /opt/node/lib/node_modules/npm ]; then
+        ln -s /opt/dsh-tools/npm /opt/node/lib/node_modules/npm
+    fi
+    for tool in npm npx; do
+        if [ ! -e "/opt/node/bin/$tool" ]; then
+            ln -s "../lib/node_modules/npm/bin/$tool-cli.js" "/opt/node/bin/$tool"
+        fi
+    done
+    if ! grep -Eq '^[[:space:]]*cache[[:space:]]*=' "$npmrc" 2>/dev/null; then
+        printf '\ncache=.npm-cache\n' >> "$npmrc"
+    fi
+    mount -o remount,ro /
+fi
+# For measuring a cold start from inside a sandboxed command, which may not read the kernel log.
+read -r started _ < /proc/uptime
+echo "$stages root $switched, start $started" > /run/dsh-boot
+dmesg > /run/dsh-dmesg 2>/dev/null || true
+cd /
+# The workspace is mounted when the app says where it is (guest/service): until then this machine
+# holds nothing of one particular start, and its state can be saved for the next ones.
+exec /opt/dsh-tools/bin/dsh-service 3<<EOF
+$key
+EOF

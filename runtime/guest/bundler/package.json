@@ -1,0 +1,8 @@
+{
+  "name": "dsh-local-guest-bundler",
+  "private": true,
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

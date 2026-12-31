@@ -1,0 +1,95 @@
+#!/bin/sh
+# PID 1 in the initramfs. Keep all user data on the writable guest disk.
+export PATH=/bin
+bb=/bin/busybox
+fail() { echo "DSH_BOOT_FAILED $1" >/dev/console; while :; do $bb sleep 60; done; }
+$bb mount -t devtmpfs devtmpfs /dev || exit 1
+exec </dev/console >/dev/console 2>&1
+$bb mount -t proc proc /proc && $bb mount -t sysfs sysfs /sys || fail sysfs
+# Seconds since the kernel started at each stage, for /run/dsh-boot.
+stages=
+mark() { read -r now _ < /proc/uptime; stages="$stages $1 $now,"; }
+mark init
+for module in virtio_mmio virtio_blk failover net_failover virtio_net crc32c_generic crc16 mbcache jbd2 ext4; do
+    $bb insmod "/$module.ko" || fail "$module"
+done
+for module in rng-core virtio-rng virtio_balloon; do
+    [ -f "/$module.ko" ] && $bb insmod "/$module.ko" 2>/dev/null || :
+done
+mark drivers
+read -r cmdline < /proc/cmdline
+cmdline=" $cmdline "
+# Prints the block device whose serial QEMU set to $1, once it has appeared.
+disk() {
+    i=0
+    while :; do
+        for dev in /sys/block/vd*; do
+            serial=
+            read -r serial < "$dev/serial" 2>/dev/null || :
+            if [ "$serial" = "$1" ] && [ -b "/dev/${dev##*/}" ]; then
+                echo "/dev/${dev##*/}"
+                return
+            fi
+        done
+        [ "$i" -lt 300 ] || return 1
+        i=$((i + 1))
+        $bb sleep 0.1
+    done
+}
+# The launch key comes through QEMU's firmware configuration device. The kernel command line, where
+# it used to be, is readable by every process; the driver is removed again after this one read.
+key=
+case "$cmdline" in *' dsh_prime=1 '*|*' dsh_populate=1 '*) ;; *)
+    $bb insmod /qemu_fw_cfg.ko || fail firmware
+    # The value has no line end, which read reports as a failure after filling the variable.
+    read -r key < /sys/firmware/qemu_fw_cfg/by_name/opt/dsh.local/key/raw || [ -n "$key" ] || fail key
+    $bb rmmod qemu_fw_cfg || fail firmware
+    [ ! -e /sys/firmware/qemu_fw_cfg ] || fail firmware
+    ;;
+esac
+case "$cmdline" in *' dsh_populate=1 '*)
+    # Image build: unpack the archive on one disk into the empty filesystem on the other.
+    target=$(disk dsh-target) && archive=$(disk dsh-archive) || fail disks
+    $bb mount -t ext4 "$target" /newroot || fail target
+    umask 0
+    $bb tar -xpf "$archive" -C /newroot || fail archive
+    $bb umount /newroot || fail unmount
+    echo DSH_POPULATED
+    $bb poweroff -f
+    ;;
+esac
+root_disk=$(disk dsh-system) && tools_disk=$(disk dsh-tools) || fail disks
+mark disks
+i=0
+until [ -d /sys/class/net/eth0 ]; do
+    [ "$i" -lt 300 ] || fail network
+    i=$((i + 1))
+    $bb sleep 0.1
+done
+mark network
+# Read-only, so that the disk file stays as it is while this machine runs: a saved machine state
+# can then be loaded again later. What a first start has to add is written in a short writable spell.
+$bb mount -t ext4 -o ro "$root_disk" /newroot || fail disk
+line=
+read -r line < /newroot/etc/resolv.conf 2>/dev/null || :
+if [ ! -d /newroot/opt/dsh-tools ] || [ ! -d /newroot/run ] || [ ! -d /newroot/root/workspace ] ||
+        [ ! -d /newroot/private ] || [ ! -d /newroot/var/mobile ] || [ ! -d /newroot/Users ] || [ "$line" != 'nameserver 10.0.2.3' ]; then
+    $bb mount -o remount,rw /newroot || fail disk
+    $bb mkdir -p /newroot/opt/dsh-tools /newroot/run /newroot/root/workspace /newroot/private /newroot/var/mobile /newroot/Users || fail tools
+    echo 'nameserver 10.0.2.3' > /newroot/etc/resolv.conf || fail dns
+    $bb mount -o remount,ro /newroot || fail disk
+fi
+$bb mount -t tmpfs -o mode=755 tmpfs /newroot/run || fail run
+tools_mode=ro
+case "$cmdline" in *' dsh_prime=1 '*) tools_mode=rw ;; esac
+$bb mount -t ext4 -o "$tools_mode,nodev,nosuid" "$tools_disk" /newroot/opt/dsh-tools || fail tools
+$bb ip link set lo up && $bb ip link set eth0 up &&
+    $bb ip addr add 10.0.2.15/24 dev eth0 &&
+    $bb ip route add default via 10.0.2.2 || fail network
+for module in netfs 9pnet 9pnet_virtio 9p; do
+    $bb insmod "/$module.ko" || fail "$module"
+done
+mark mounted
+for fs in dev sys proc; do $bb mount --move "/$fs" "/newroot/$fs" || fail "$fs"; done
+$bb cp /dsh-start /newroot/run/ || fail init
+DSH_STAGES=$stages DSH_KEY=$key exec $bb switch_root /newroot /run/dsh-start
