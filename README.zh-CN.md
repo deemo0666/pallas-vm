@@ -96,7 +96,7 @@ node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools
 - **只读工具盘上的预编译缓存**：npm 的 V8 代码缓存、Python 标准库的 `.pyc`、CA 证书、ripgrep，都在制作镜像时用同一个内核启动生成。
 - **npm 用 esbuild 打成单文件**，少用的模块延迟加载。
 - **稀疏 home 盘**，inode 表不预先初始化（`noinit_itable`），写多少长多少。
-- **bubblewrap 沙箱丢弃全部 capability**：命令不能重挂根、加载模块或读其他进程。
+- **每条命令一个沙箱**（[`sandbox.rs`](runtime/guest/service/src/sandbox.rs)）：命令服务用几个系统调用直接建好新的进程和挂载命名空间，省掉每次启动 bubblewrap。命令拿到的是只读的系统和自己的 `/tmp`、`/dev`、`/proc`，只看得到自己的进程，不能重挂根、加载模块或改内核设置。iPhone 15 上一条空命令从 361 ms 降到 175 ms。
 
 ### 宿主集成
 - **原生卸载**：`rg`、`grep`、`find`、`sha*sum` 被识别后在宿主进程里用 ripgrep 自己的库执行，完全绕开 9p。
@@ -117,7 +117,7 @@ node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools
 │   ┌──────────────────── virt 机器 · 2 × vCPU ─────────────────────┐        │
 │   │ Linux 6.12 virt ── virtio-mmio: blk ×3 · net · 9p · fw_cfg    │        │
 │   │ initramfs（busybox，未压缩）→ 只读 ext4 根（Ubuntu 24.04）       │        │
-│   │ bubblewrap 沙箱（--cap-drop ALL）· tmpfs /tmp · 独立 /root 盘   │        │
+│   │ 每条命令一个沙箱 · tmpfs /tmp · 独立 /root 盘                   │        │
 │   └───────────────────────────────────────────────────────────────┘        │
 └───────────────────────────────────────────────────────────────────────────┘
 ```

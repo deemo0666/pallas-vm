@@ -96,7 +96,7 @@ User-mode emulation is lighter and has no boot at all; full-system emulation buy
 - **Precompiled caches on a read-only tools disk**: V8 code cache for npm, `.pyc` for Python's standard library, CA bundle and ripgrep, all built at image time by booting the same kernel.
 - **npm bundled with esbuild** into one file, with lazy loading for rarely used modules.
 - **Sparse home disk** with uninitialised inode tables (`noinit_itable`), so it grows only with what is written.
-- **bubblewrap sandbox with every capability dropped**: commands cannot remount root, load modules or read other processes.
+- **A sandbox for each command** ([`sandbox.rs`](runtime/guest/service/src/sandbox.rs)): the command service sets up new process and mount namespaces itself, in a few system calls, instead of starting bubblewrap every time. A command gets a read-only system, a `/tmp`, `/dev` and `/proc` of its own, and sees only its own processes. It cannot remount root, load modules or change kernel settings. An empty command went from 361 to 175 ms on an iPhone 15.
 
 ### Host integration
 - **Native offload**: `rg`, `grep`, `find` and `sha*sum` are recognised and run in the host process on ripgrep's own libraries, skipping 9p entirely.
@@ -117,7 +117,7 @@ User-mode emulation is lighter and has no boot at all; full-system emulation buy
 │   ┌──────────────────── virt machine · 2 × vCPU ──────────────────┐        │
 │   │ Linux 6.12 virt ── virtio-mmio: blk ×3 · net · 9p · fw_cfg    │        │
 │   │ initramfs (busybox, uncompressed) → read-only ext4 root       │        │
-│   │ (Ubuntu 24.04) · bubblewrap (--cap-drop ALL) · tmpfs · /root  │        │
+│   │ (Ubuntu 24.04) · a sandbox for each command · tmpfs · /root   │        │
 │   └───────────────────────────────────────────────────────────────┘        │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
