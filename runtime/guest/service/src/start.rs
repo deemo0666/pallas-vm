@@ -262,7 +262,7 @@ pub fn resume(now: i64, workspace: &str, seed: &[u8]) -> Done<bool> {
     if !mountpoint(WORKSPACE) && !mount_workspace() {
         return Err("workspace mount".into());
     }
-    // bwrap makes the root read-only and grants the canonical workspace mount.
+    // The sandbox makes the root read-only and grants the canonical workspace mount.
     // Bind aliases can retain the read-only flag. Symlinks resolve to one mount.
     let alternate = if let Some(rest) = workspace.strip_prefix("/private").filter(|r| r.starts_with("/var/")) {
         Some(rest.to_string())

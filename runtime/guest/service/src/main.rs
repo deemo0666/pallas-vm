@@ -22,7 +22,7 @@ mod start;
 mod workspace;
 
 use run::{Client, Job, Start};
-use sandbox::Mode;
+use sandbox::{Mode, Sandbox};
 
 /// Enough for a request, whose output lies on the heap; every thread's is memory of the phone's.
 pub const STACK: usize = 256 << 10;
@@ -294,11 +294,7 @@ fn shell(spec: &Value, client: &mut Client) -> Result<(), Failure> {
     if mounted_writable("/root") {
         roots.push("/root".into());
     }
-    let bash = ["bash", "-c", command];
-    let argv = match mode {
-        Mode::FullAccess => bash.map(String::from).to_vec(),
-        _ => sandbox::confine(&bash, mode, policy["workspaceRoot"].as_str().unwrap_or(start::WORKSPACE), &roots)?,
-    };
+    let sandbox = Sandbox::of(mode, policy["workspaceRoot"].as_str().unwrap_or(start::WORKSPACE), &roots)?;
     let mut env = environment();
     // Colours, pagers and moving cursors would garble what the model reads.
     env.extend([("NO_COLOR", "1"), ("TERM", "dumb"), ("PAGER", "cat"), ("GIT_PAGER", "cat")].map(|(name, value)| (name.into(), value.into())));
@@ -307,7 +303,8 @@ fn shell(spec: &Value, client: &mut Client) -> Result<(), Failure> {
     }
     let killed_before = oom_kills();
     let mut job = Job::start(Start {
-        argv,
+        argv: ["bash", "-c", command].map(String::from).to_vec(),
+        sandbox,
         cwd: spec["workdir"].as_str().unwrap_or(start::WORKSPACE),
         env,
         stdin: spec["stdin"].as_str().map(|text| text.as_bytes().to_vec()),
@@ -338,7 +335,7 @@ fn shell(spec: &Value, client: &mut Client) -> Result<(), Failure> {
             unsafe { libc::syncfs(home.as_raw_fd()) };
         }
     }
-    let sandbox = sandbox::verdict(mode, job.code(), &job.stderr.text())?;
+    let sandbox = sandbox::verdict(mode, job.code(), &job.stderr.text());
     client.send(&json!({
         "result": {
             "exitCode": job.code(), "signal": job.signal_name(), "timedOut": job.timed_out, "aborted": job.aborted, "timeoutMs": timeout,
@@ -355,8 +352,8 @@ fn read(spec: &Value, client: &mut Client) -> Result<(), Failure> {
     let _visit = workspace::enter()?;
     let path = spec["path"].as_str().unwrap_or_default();
     let script = "if [ -f \"$1\" ]; then exec /bin/cat -- \"$1\"; elif [ -e \"$1\" ]; then exit 3; else exit 4; fi";
-    let argv = sandbox::confine(&["/bin/sh", "-c", script, "read", path], Mode::ReadOnly, start::WORKSPACE, &[])?;
-    let mut job = Job::start(Start { argv, cwd: start::WORKSPACE, env: environment(), stdin: None, stdout: 0, stderr: 0,
+    let argv = ["/bin/sh", "-c", script, "read", path].map(String::from).to_vec();
+    let mut job = Job::start(Start { argv, sandbox: Some(Sandbox::read_only()), cwd: start::WORKSPACE, env: environment(), stdin: None, stdout: 0, stderr: 0,
         grace: Duration::from_secs(3), limit: None })?;
     job.pass_on(client);
     if job.code() != Some(0) {
@@ -372,10 +369,10 @@ fn ripgrep(spec: &Value, client: &mut Client) -> Result<(), Failure> {
     let _visit = workspace::enter()?;
     let mut argv = vec![format!("{TOOLS}/bin/rg")];
     argv.extend(spec["argv"].as_array().into_iter().flatten().filter_map(|part| part.as_str().map(String::from)));
-    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let most = |name: &str| spec[name].as_u64().unwrap_or(64000) as usize;
     let mut job = Job::start(Start {
-        argv: sandbox::confine(&argv, Mode::ReadOnly, start::WORKSPACE, &[])?,
+        argv,
+        sandbox: Some(Sandbox::read_only()),
         cwd: spec["cwd"].as_str().unwrap_or(start::WORKSPACE),
         env: environment(),
         stdin: None,
@@ -396,12 +393,13 @@ fn main() {
     let key = key.trim();
     assert!(is_key(key), "missing guest launch key");
     *lock(&KEY) = key.to_string();
-    // One sandboxed command before listening, so before the machine is saved: bwrap and bash are then read and
+    // One sandboxed command before listening, so before the machine is saved: bash is then read and
     // loaded in the saved state, not by the first command of every later start.
-    let warm = sandbox::confine(&["bash", "-c", "true"], Mode::WorkspaceWrite, "/tmp", &[]).unwrap_or_default();
-    let warmed = std::process::Command::new(sandbox::RUNNER).args(warm.get(1..).unwrap_or_default()).status();
-    if !warmed.as_ref().is_ok_and(|status| status.success()) {
-        eprintln!("DSH_GUEST_WARMUP {warmed:?}");
+    let warm = fs::File::open("/dev/null").map_err(|_| Failure::new("guest_not_started"))
+        .and_then(|null| Sandbox::read_only().start(&["bash", "-c", "true"].map(String::from), "/", environment(), [null.as_raw_fd(); 3]))
+        .map(run::disown);
+    if !warm.as_ref().is_ok_and(|status| status.is_some_and(|status| status.success())) {
+        eprintln!("DSH_GUEST_WARMUP {warm:?}");
     }
     let listener = loop {
         match TcpListener::bind(ADDRESS) {
