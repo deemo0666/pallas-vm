@@ -35,8 +35,11 @@ export PATH="$(brew --prefix rustup)/bin:$PATH"
 rustup default stable && rustup target add aarch64-unknown-linux-musl
 
 git clone https://github.com/deemo0666/pallas-vm && cd pallas-vm
-python3 runtime/build.py                                                   # kernel, initramfs and disks
-node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools      # boots the machine and runs commands in it
+
+# Makes the kernel, initramfs and disks
+python3 runtime/build.py
+# Boots the machine and runs commands in it
+node runtime/tests/guest-service/service.mjs runtime/Build/LinuxTools
 ```
 
 ## Performance
